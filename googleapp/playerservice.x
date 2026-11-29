@@ -145,16 +145,17 @@ static NSOperationQueue *TRPlayerQueue(void) {
 }
 
 typedef void (^TRPlayerFetchDone)(NSDictionary *json, NSString *failureReason);
-static void TRFetchPlayer(NSString *videoID, NSArray *clients, NSUInteger index, NSString *firstFailure, TRPlayerFetchDone done);
+static void TRFetchPlayerEx(NSString *videoID, NSArray *clients, NSUInteger index, NSString *firstFailure, BOOL signedIn, TRPlayerFetchDone done);
+extern BOOL TRAuthorizeRequestExt(NSMutableURLRequest *req);
 
 
 // Plain 360p links from the android/iOS clients stop working after about a minute of data. Hand the app a
 // 127.0.0.1 link instead: it fetches the real stream in small ranges and swaps in a fresh URL when YouTube says 403.
 static BOOL TRUsesOverride(NSString *type) { return [type isEqualToString:@"tuberepair"] || ([type isEqualToString:@"custom"] && [TRPlayerPrefs()[@"CustomStreamURL"] length]); }
 
-static void TRProxyFormats(NSMutableDictionary *json, NSString *videoID, YoutubeClientType *client) {
+static void TRProxyFormats(NSMutableDictionary *json, NSString *videoID, YoutubeClientType *client, BOOL signedIn) {
     NSString *ptype = TRPlayerPrefs()[@"StreamType"];
-    NSLog(@"[TubeReplacer] player %@: %@ StreamType=%@ proxy=%@", @"2.0.200", videoID, ptype ?: @"(default)", TRUsesOverride(ptype) ? @"off (custom server)" : @"on");
+    NSLog(@"[TubeReplacer] player %@: %@ StreamType=%@ proxy=%@", @"2.0.294", videoID, ptype ?: @"(default)", TRUsesOverride(ptype) ? @"off (custom server)" : @"on");
     if (TRUsesOverride(ptype)) return;
     for (NSMutableDictionary *f in TRMuxedFormats(json)) {
         if (![f isKindOfClass:[NSMutableDictionary class]]) continue;
@@ -163,7 +164,7 @@ static void TRProxyFormats(NSMutableDictionary *json, NSString *videoID, Youtube
         NSString *(^refresh)(void) = ^NSString *{
             __block NSString *fresh = nil;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            TRFetchPlayer(videoID, @[client], 0, nil, ^(NSDictionary *j, NSString *why) {
+            TRFetchPlayerEx(videoID, @[client], 0, nil, signedIn, ^(NSDictionary *j, NSString *why) {
                 for (NSDictionary *g in TRMuxedFormats(j)) if ([[g[@"itag"] description] isEqualToString:itag]) { fresh = [g[@"url"] copy]; break; }
                 dispatch_semaphore_signal(sem);
             });
@@ -174,11 +175,24 @@ static void TRProxyFormats(NSMutableDictionary *json, NSString *videoID, Youtube
         NSString *local = TRProxyStream(url, ua, [f[@"contentLength"] longLongValue],
                                         [NSString stringWithFormat:@"%@/itag%@", videoID, itag], refresh);
         if (local) f[@"url"] = local;
+        NSLog(@"[TubeReplacer] player stream %@ itag %@: host=%@ contentLength=%@ -> %@", videoID, itag, [[NSURL URLWithString:url] host], f[@"contentLength"] ?: @"(none)", local ? @"served locally" : @"direct (not proxied)");
+        { // one-byte probe of the real stream so a log shows whether YouTube hands the file out
+            NSMutableURLRequest *pr = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url] cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:10];
+            [pr setValue:@"bytes=0-1" forHTTPHeaderField:@"Range"];
+            if ([ua length]) [pr setValue:ua forHTTPHeaderField:@"User-Agent"];
+            NSHTTPURLResponse *prr = nil; NSError *pe = nil;
+            [NSURLConnection sendSynchronousRequest:pr returningResponse:&prr error:&pe];
+            NSLog(@"[TubeReplacer] player stream %@ itag %@: probe http=%ld err=%@", videoID, itag, (long)[prr statusCode], pe);
+        }
     }
+    if (![TRMuxedFormats(json) count]) NSLog(@"[TubeReplacer] player stream %@: no muxed formats to proxy", videoID);
 }
 
 // Try each client in turn until one yields a playable response.
 static void TRFetchPlayer(NSString *videoID, NSArray *clients, NSUInteger index, NSString *firstFailure, TRPlayerFetchDone done) {
+    TRFetchPlayerEx(videoID, clients, index, firstFailure, NO, done);
+}
+static void TRFetchPlayerEx(NSString *videoID, NSArray *clients, NSUInteger index, NSString *firstFailure, BOOL signedIn, TRPlayerFetchDone done) {
     if (index >= [clients count]) {
         done(nil, firstFailure ?: @"No playable stream was found for this video.");
         return;
@@ -186,13 +200,15 @@ static void TRFetchPlayer(NSString *videoID, NSArray *clients, NSUInteger index,
     YoutubeClientType *client = clients[index];
     NSData *body = [TRRequestBuilder playerBodyWithVideoId:videoID poToken:nil signatureTimestamp:nil client:client];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
-        [NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false&noauth=1"]
+        [NSURL URLWithString:signedIn ? @"https://www.youtube.com/youtubei/v1/player?prettyPrint=false" : @"https://www.youtube.com/youtubei/v1/player?prettyPrint=false&noauth=1"]
                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
                                                    timeoutInterval:20.0];
     [req setHTTPMethod:@"POST"];
     [req setHTTPBody:body];
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     if ([client.useragent length]) [req setValue:client.useragent forHTTPHeaderField:@"User-Agent"];
+    // videos that need a signed-in viewer (age / content checks): ask with the account's cookies
+    if (signedIn && !TRAuthorizeRequestExt(req)) { done(nil, firstFailure ?: @"Sign in to watch this video."); return; }
 
     [NSURLConnection sendAsynchronousRequest:req queue:TRPlayerQueue()
                            completionHandler:^(NSURLResponse *resp, NSData *data, NSError *err) {
@@ -202,7 +218,7 @@ static void TRFetchPlayer(NSString *videoID, NSArray *clients, NSUInteger index,
             if ([parsed isKindOfClass:[NSDictionary class]]) json = parsed;
         }
         if (json && TRPlayable(json)) {
-            TRProxyFormats((NSMutableDictionary *)json, videoID, client);
+            TRProxyFormats((NSMutableDictionary *)json, videoID, client, signedIn);
             done(json, nil);
             return;
         }
@@ -213,8 +229,8 @@ static void TRFetchPlayer(NSString *videoID, NSArray *clients, NSUInteger index,
             if ([why length]) reason = why;
             else if ([status length] && ![status isEqualToString:@"OK"]) reason = [NSString stringWithFormat:@"This video is unavailable (%@).", status];
         }
-        NSLog(@"[TubeReplacer] player client %lu failed for %@ (%@)", (unsigned long)index, videoID, reason ?: err);
-        TRFetchPlayer(videoID, clients, index + 1, reason, done);
+        NSLog(@"[TubeReplacer] player client %lu%@ failed for %@ (%@)", (unsigned long)index, signedIn ? @" (signed in)" : @"", videoID, reason ?: err);
+        TRFetchPlayerEx(videoID, clients, index + 1, reason, signedIn, done);
     }];
 }
 
@@ -226,7 +242,22 @@ void TRFetchPlayerJSON(NSString *videoID, void (^done)(NSDictionary *json, NSStr
     if ([type isEqualToString:@"tuberepair"]) override = [NSURL URLWithString:[@"https://tuberepair.uptimetrackers.com/getvideo/" stringByAppendingString:videoID]];
     else if ([type isEqualToString:@"custom"] && [TRPlayerPrefs()[@"CustomStreamURL"] length])
         override = [NSURL URLWithString:[TRPlayerPrefs()[@"CustomStreamURL"] stringByReplacingOccurrencesOfString:@"%v" withString:videoID]];
-    TRFetchPlayer(videoID, TRClientsForPreference(override ? nil : type), 0, nil, ^(NSDictionary *json, NSString *failure) {
+    NSArray *firstClients = TRClientsForPreference(override ? nil : type);
+    if (!override) firstClients = [firstClients arrayByAddingObjectsFromArray:@[[YoutubeClientType androidVrClient], [YoutubeClientType visionOSClient]]];
+    TRFetchPlayer(videoID, firstClients, 0, nil, ^(NSDictionary *json, NSString *failure) {
+        if (!override && !json) {
+            // age / content gated videos (an end card or link can lead to one): retry as the signed-in account
+            TRFetchPlayerEx(videoID, @[[YoutubeClientType androidClient], [YoutubeClientType androidVrClient]], 0, nil, YES, ^(NSDictionary *sj, NSString *sf) {
+                NSLog(@"[TubeReplacer] player: signed-in retry for %@: %@", videoID, sj ? @"playable" : (sf ?: @"failed"));
+                done(sj, sj ? nil : (failure ?: sf));
+            });
+            return;
+        }
+        // a live stream has no file for the custom server to give (it returns a clip that ends and restarts): play the live manifest
+        if (override && json && [json[@"videoDetails"] isKindOfClass:[NSDictionary class]] && [json[@"videoDetails"][@"isLive"] boolValue] && TRHLSURL(json)) {
+            NSLog(@"[TubeReplacer] player: %@ is live, skipping the %@ server", videoID, type);
+            done(json, nil); return;
+        }
         if (!override) { done(json, failure); return; }
         NSMutableDictionary *m = json ? [[json mutableCopy] autorelease] : [NSMutableDictionary dictionary];
         if (!json) {

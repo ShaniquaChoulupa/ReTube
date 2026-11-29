@@ -37,8 +37,10 @@
 static const char kTRParamsKey;
 static NSString *const kTRDummy = @"this value shouldn't be seen. if you see this in a request, ping @Preloading with the request sent!";
 
-static UIWebView *TRSignInWebView(id delegate) {
+// UIWebView (<= 13) or WKWebView (14 with enableWebKit); both take loadHTMLString:baseURL:
+static id TRSignInWebView(id delegate) {
     @try {
+        if ([delegate respondsToSelector:@selector(wkWebView)]) { id w = [delegate performSelector:@selector(wkWebView)]; if (w) return w; }
         if ([delegate respondsToSelector:@selector(webView)]) return [delegate performSelector:@selector(webView)];
         return [delegate valueForKey:@"webView"];
     } @catch (NSException *e) { return nil; }
@@ -54,6 +56,33 @@ static NSMutableDictionary *TRParams(id auth) {
     NSMutableDictionary *d = objc_getAssociatedObject(auth, &kTRParamsKey);
     if (!d) { d = [NSMutableDictionary dictionary]; objc_setAssociatedObject(auth, &kTRParamsKey, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     return d;
+}
+
+// The account's cookie fields are also kept in the app's own plist: after a relaunch the identity comes back from the
+// keychain without them on some versions (13.37), and every request then went out anonymous.
+static NSString *TRAccountPath(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Preferences/dev.preloading.tubereplacer.account.plist"]; }
+static BOOL TRAccountComplete(NSDictionary *p) {
+    for (NSString *k in @[@"SID", @"HSID", @"SSID", @"SAPISID", @"DATASYNC_ID"]) if (![p[k] isKindOfClass:[NSString class]] || ![p[k] length]) return NO;
+    return YES;
+}
+static void TRSaveAccount(NSDictionary *p) {
+    if (!TRAccountComplete(p)) return;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    for (NSString *k in p) if ([p[k] isKindOfClass:[NSString class]]) d[k] = p[k];
+    [d writeToFile:TRAccountPath() atomically:YES];
+}
+static NSDictionary *TRSavedAccount(void) { return [NSDictionary dictionaryWithContentsOfFile:TRAccountPath()]; }
+
+// a stand-alone authorizer built from the saved copy, for requests made before the app's own identity is ready
+id TRSavedAccountAuth(void) {
+    static id fallback = nil;
+    NSDictionary *saved = TRSavedAccount();
+    if (!TRAccountComplete(saved)) return nil;
+    Class C = NSClassFromString(@"SSOLoginScopedAuthorization");
+    if (!C) return nil;
+    if (!fallback) fallback = [[C alloc] init];
+    if (![[TRParams(fallback) objectForKey:@"SID"] length]) [TRParams(fallback) addEntriesFromDictionary:saved];
+    return fallback;
 }
 
 static void TRMarkSignedIn(id auth) {
@@ -82,6 +111,7 @@ extern NSDictionary *gTRLastAccountParams;
     if ([params isKindOfClass:[NSDictionary class]]) [p addEntriesFromDictionary:params];
     { NSDictionary *old = gTRLastAccountParams; gTRLastAccountParams = [p copy]; [old release]; }
     TRMarkSignedIn(self);
+    TRSaveAccount(p);
 }
 
 %new
@@ -110,7 +140,11 @@ extern NSDictionary *gTRLastAccountParams;
 -(NSString*)loginInfo { return TRParams(self)[@"LOGIN_INFO"]; }
 
 -(BOOL)canAuthorize {
-    NSDictionary *p = TRParams(self);
+    NSMutableDictionary *p = TRParams(self);
+    if (!TRAccountComplete(p) && [p count]) {   // restored without the cookie fields: fill them from the saved copy
+        NSDictionary *saved = TRSavedAccount();
+        if (TRAccountComplete(saved)) { for (NSString *k in saved) if (![p[k] length]) p[k] = saved[k]; TRMarkSignedIn(self); }
+    }
     return [p[@"SID"] length] && [p[@"HSID"] length] && [p[@"SSID"] length] && [p[@"SAPISID"] length] && [p[@"DATASYNC_ID"] length];
 }
 
@@ -132,7 +166,14 @@ extern NSDictionary *gTRLastAccountParams;
 
 %new
 -(BOOL)authorizeNSRequest:(NSMutableURLRequest **)request {
-    NSDictionary *p = TRParams(self);
+    NSMutableDictionary *p = TRParams(self);
+    if (!TRAccountComplete(p)) {
+        NSMutableArray *missing = [NSMutableArray array];
+        for (NSString *k in @[@"SID", @"HSID", @"SSID", @"SAPISID", @"DATASYNC_ID"]) if (![p[k] length]) [missing addObject:k];
+        NSDictionary *saved = TRSavedAccount();
+        NSLog(@"[TubeReplacer] signin12: account fields missing [%@] (have %lu), %@", [missing componentsJoinedByString:@","], (unsigned long)[p count], TRAccountComplete(saved) ? @"restoring from the saved copy" : @"no saved copy");
+        if (TRAccountComplete(saved)) { for (NSString *k in saved) if (![p[k] length]) p[k] = saved[k]; TRMarkSignedIn(self); }
+    }
     NSString *sid = p[@"SID"], *hsid = p[@"HSID"], *ssid = p[@"SSID"], *sapisid = p[@"SAPISID"];
     NSString *sidcc = p[@"SIDCC"], *datasyncID = p[@"DATASYNC_ID"], *pageID = p[@"PAGE_ID"], *loginInfo = p[@"LOGIN_INFO"];
     if (![hsid length] || ![ssid length] || ![sapisid length] || ![sid length] || ![datasyncID length] || !*request) return NO;
@@ -277,9 +318,20 @@ extern NSDictionary *gTRLastAccountParams;
 
 %end
 
-static BOOL TRProcessSignInCookies(id signIn, id cookieStorage) {
+static BOOL TRProcessSignInCookies(id signIn, id cookieStorage, NSArray *extra) {
     NSURL *url = [NSURL URLWithString:@"https://m.youtube.com/ytscframe"];
     NSArray *cookies = [cookieStorage cookiesForURL:url];
+    if ([extra count]) {   // 14.x WebKit sign-in: the cookies come from WKWebView, not the shared jar
+        NSMutableDictionary *byName = [NSMutableDictionary dictionary];
+        for (NSHTTPCookie *c in cookies) byName[[c name]] = c;
+        for (NSHTTPCookie *c in extra) {
+            if (![c isKindOfClass:[NSHTTPCookie class]]) continue;
+            NSString *d = [c domain] ?: @"";
+            if ([d rangeOfString:@"youtube"].location == NSNotFound && [d rangeOfString:@"google"].location == NSNotFound) continue;
+            byName[[c name]] = c;
+        }
+        cookies = [byName allValues];
+    }
     NSHTTPCookie *sid = nil, *hsid = nil, *ssid = nil, *sapisid = nil, *sidcc = nil, *logininfo = nil, *pageid = nil;
     for (NSHTTPCookie *c in cookies) {
         NSString *n = [c name];
@@ -299,8 +351,9 @@ static BOOL TRProcessSignInCookies(id signIn, id cookieStorage) {
     }
     if (!(sid && hsid && ssid && sapisid)) return NO;
     if (!pageid) {
-        UIWebView *webView = TRSignInWebView([signIn delegate]);
-        if (![[[[webView request] URL] absoluteString] isEqualToString:@"https://m.youtube.com/ytscframe?tubereplacer_next_login=1"]) {
+        id webView = TRSignInWebView([signIn delegate]);
+        NSURL *curURL = [webView respondsToSelector:@selector(request)] ? [[webView request] URL] : ([webView respondsToSelector:@selector(URL)] ? [webView URL] : nil);
+        if (![[curURL absoluteString] isEqualToString:@"https://m.youtube.com/ytscframe?tubereplacer_next_login=1"]) {
             NSLog(@"[TubeReplacer] signin12: cookies ready, showing the account selector");
             [webView loadHTMLString:@"Loading..." baseURL:[NSURL URLWithString:@"https://m.youtube.com/ytscframe?tubereplacer_next_login=1"]];
             [signIn generateSelectAccountPageWithSID:[sid value] hsid:[hsid value] ssid:[ssid value] sapisid:[sapisid value]];
@@ -322,14 +375,59 @@ static BOOL TRProcessSignInCookies(id signIn, id cookieStorage) {
     return YES;
 }
 
+// ---- the "Choose an account" page: robust account discovery ----
+static BOOL gTRSelFallback = NO;
+static void TRCollectAccountItemsInto(id n, NSMutableArray *out, int depth) {
+    if (depth > 24) return;
+    if ([n isKindOfClass:[NSDictionary class]]) {
+        if ([n[@"accountItem"] isKindOfClass:[NSDictionary class]]) { [out addObject:n]; return; }
+        for (id k in n) TRCollectAccountItemsInto(n[k], out, depth + 1);
+    } else if ([n isKindOfClass:[NSArray class]]) { for (id e in n) TRCollectAccountItemsInto(e, out, depth + 1); }
+}
+static NSArray *TRCollectAccountItems(id json) { NSMutableArray *a = [NSMutableArray array]; TRCollectAccountItemsInto(json, a, 0); return a; }
+static NSString *TRYouTubeCookieHeader(NSString *sid, NSString *hsid, NSString *ssid, NSString *sapisid) {
+    NSMutableDictionary *m = [NSMutableDictionary dictionaryWithObjectsAndKeys:@"true", @"hideBrowserUpgradeBox", hsid ?: @"", @"HSID", ssid ?: @"", @"SSID", sapisid ?: @"", @"SAPISID", sapisid ?: @"", @"__Secure-3PAPISID", sid ?: @"", @"SID", nil];
+    for (NSString *u in @[ @"https://m.youtube.com/ytscframe", @"https://www.youtube.com/", @"https://accounts.google.com/" ]) {
+        for (NSHTTPCookie *c in [[NSHTTPCookieStorage sharedHTTPCookieStorage] cookiesForURL:[NSURL URLWithString:u]]) {
+            NSString *n = [c name]; NSString *v = [c value];
+            if ([n length] && [v length] && ![n isEqual:@"tubereplacer_account_selected"] && !m[n]) m[n] = v;
+        }
+    }
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSString *k in m) [parts addObject:[NSString stringWithFormat:@"%@=%@", k, m[k]]];
+    return [parts componentsJoinedByString:@"; "];
+}
+static NSString *TRSapisidHash(NSString *sapisid, NSString *origin) {
+    long now = (long)[[NSDate date] timeIntervalSince1970];
+    NSData *sd = [[NSString stringWithFormat:@"%ld %@ %@", now, sapisid, origin] dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t dg[CC_SHA1_DIGEST_LENGTH]; CC_SHA1([sd bytes], (CC_LONG)[sd length], dg);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", dg[i]];
+    return [NSString stringWithFormat:@"SAPISIDHASH %ld_%@", now, hex];
+}
+
 %hook SSOOAuth2SignIn
 
 %new
 -(void)generateSelectAccountPageWithSID:(NSString*)sid hsid:(NSString*)hsid ssid:(NSString*)ssid sapisid:(NSString*)sapisid {
-  NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://m.youtube.com/getAccountSwitcherEndpoint"]]; // thanks for asking, yes, it is the same as the user in myprofile.x. it doesn't include channel id, so we can't use this outright, would make my life easier tho.
-
-  NSString *cookieData = [NSString stringWithFormat:@"hideBrowserUpgradeBox=true; HSID=%@; SSID=%@; SAPISID=%@; __Secure-3PAPISID=%@; SID=%@", hsid,ssid,sapisid,sapisid,sid];
-  [request setValue:cookieData forHTTPHeaderField:@"Cookie"];
+  NSMutableURLRequest *request;
+  if (gTRSelFallback) { // the mobile switcher page gave no accounts: ask the web accounts list instead
+    NSString *origin = @"https://www.youtube.com";
+    request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/account/accounts_list?prettyPrint=false&key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"]];
+    [request setHTTPMethod:@"POST"];
+    [request setHTTPBody:[NSJSONSerialization dataWithJSONObject:@{ @"context": @{ @"client": @{ @"clientName": @"WEB", @"clientVersion": @"2.20241001.00.00", @"hl": @"en" } } } options:0 error:nil]];
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:origin forHTTPHeaderField:@"Origin"];
+    [request setValue:origin forHTTPHeaderField:@"X-Origin"];
+    [request setValue:TRSapisidHash(sapisid, origin) forHTTPHeaderField:@"Authorization"];
+    [request setValue:@"0" forHTTPHeaderField:@"X-Goog-AuthUser"];
+  } else {
+    request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://m.youtube.com/getAccountSwitcherEndpoint"]];
+    [request setValue:TRSapisidHash(sapisid, @"https://m.youtube.com") forHTTPHeaderField:@"Authorization"];
+    [request setValue:@"https://m.youtube.com" forHTTPHeaderField:@"Origin"];
+  }
+  [request setHTTPShouldHandleCookies:NO];
+  [request setValue:TRYouTubeCookieHeader(sid, hsid, ssid, sapisid) forHTTPHeaderField:@"Cookie"];
 
   [NSURLConnection sendAsynchronousRequest:request 
                                       queue:[NSOperationQueue mainQueue] 
@@ -339,11 +437,17 @@ static BOOL TRProcessSignInCookies(id signIn, id cookieStorage) {
           htmlString = [NSString stringWithFormat:@"<html><body>Something went wrong. %@", error];
           NSLog(@"Error: %@", error.localizedDescription);
       } else {
-          NSData *cleanData = [NSData dataWithBytes:([data bytes] + 5) length:([data length]-5)];
+          const char *rawBytes = (const char *)[data bytes]; NSUInteger skip = ([data length] > 5 && rawBytes[0] == ')') ? 5 : 0;
+          NSData *cleanData = [NSData dataWithBytes:rawBytes + skip length:[data length] - skip];
           NSDictionary *json = [NSJSONSerialization JSONObjectWithData:cleanData options:NSJSONReadingMutableContainers error:nil];
 
           NSArray *accounts = [TRJSONUtils arrayFromJSON:json keyPath:@"data.actions[0].getMultiPageMenuAction.menu.multiPageMenuRenderer.sections[0].accountSectionListRenderer.contents[0].accountItemSectionRenderer.contents"];
 
+          NSArray *generic = TRCollectAccountItems(json);
+          NSLog(@"[TubeReplacer] signin12: account switcher%@ http=%ld bytes=%lu path=%lu generic=%lu keys=%@", gTRSelFallback ? @" (accounts_list)" : @"", (long)([response isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)response statusCode] : 0), (unsigned long)[data length], (unsigned long)[accounts count], (unsigned long)[generic count], [json isKindOfClass:[NSDictionary class]] ? [[json allKeys] componentsJoinedByString:@","] : @"(not json)");
+          if (![accounts count]) accounts = generic;
+          if (![accounts count] && !gTRSelFallback) { gTRSelFallback = YES; [self generateSelectAccountPageWithSID:sid hsid:hsid ssid:ssid sapisid:sapisid]; return; }
+          gTRSelFallback = NO;
           // int index = -1;
           
           NSMutableString *allAccountsHTML = [[NSMutableString alloc] init];
@@ -414,7 +518,7 @@ static BOOL TRProcessSignInCookies(id signIn, id cookieStorage) {
         }
 
         // render
-        UIWebView *webView = TRSignInWebView([(id)self delegate]);
+        id webView = TRSignInWebView([(id)self delegate]);
         [webView loadHTMLString:htmlString baseURL:[NSURL URLWithString:@"https://m.youtube.com/ytscframe?tubereplacer_next_login=1"]];
   }];
 
@@ -424,12 +528,12 @@ static BOOL TRProcessSignInCookies(id signIn, id cookieStorage) {
 }
 
 -(BOOL)cookiesChanged:(id)cookieStorage {
-    return TRProcessSignInCookies(self, cookieStorage);
+    return TRProcessSignInCookies(self, cookieStorage, nil);
 }
 
 // 13.x: the sign-in screen hands over the cookie array and looks for an oauth_code cookie itself
 -(void)cookiesDidUpdate:(id)cookies {
-    TRProcessSignInCookies(self, [NSHTTPCookieStorage sharedHTTPCookieStorage]);
+    TRProcessSignInCookies(self, [NSHTTPCookieStorage sharedHTTPCookieStorage], [cookies isKindOfClass:[NSArray class]] ? cookies : nil);
 }
 
 -(void)authCodeObtained {
@@ -549,6 +653,10 @@ static BOOL TRProcessSignInCookies(id signIn, id cookieStorage) {
     %orig;
     NSLog(@"[TubeReplacer] signin12: willBeginSignIn done; context callback=%@", [[(id)self signInContext] signInCallback]);
 }
+-(void)service:(id)svc startSignInWithAuthAdvice:(id)advice callback:(id)cb {
+    NSLog(@"[TubeReplacer] signin12: startSignInWithAuthAdvice(callback) code=%@ uri=%@", [advice valueForKey:@"adviceCode"], [advice valueForKey:@"URI"]);
+    %orig;
+}
 -(void)service:(id)svc startSignInWithAuthAdvice:(id)advice {
     NSLog(@"[TubeReplacer] signin12: startSignInWithAuthAdvice context=%@ callback=%@ code=%@", [(id)self signInContext], [[(id)self signInContext] signInCallback], [advice valueForKey:@"adviceCode"]);
     %orig;
@@ -563,6 +671,96 @@ static BOOL TRProcessSignInCookies(id signIn, id cookieStorage) {
 %hook YTBaseInnerTubeService
 -(void)processErrorResponseWithRequestState:(id)state error:(NSError*)error {
     NSLog(@"[TubeReplacer] innertube error: %@", error);
+    %orig;
+}
+%end
+
+// 13.37 / 14: the sign-in screen is a WKWebView with a non persistent data store. That store is only readable
+// through WKHTTPCookieStore (iOS 11+), and the tweak's account selector page and cookie swap were written for the
+// UIWebView of 12.x / 13.02 (shared cookie jar), which the app still has: ask for that one.
+%hook SSOConfiguration
+-(BOOL)enableWebKit { return NO; }
+%end
+
+// 14.x moved the sign-in advice, token and cookie requests into SSORPCService. Without an answer here the app asks
+// Google's real server, which sends the modern login page that old iOS web views cannot run (Next does nothing).
+%hook SSORPCService
+-(void)requestAuthAdviceReauthenticating:(id)a service:(id)s callback:(void (^)(id, NSError *))callback {
+    NSLog(@"[TubeReplacer] signin12: rpc auth advice requested (14.x), answering locally");
+    id advice = [[NSClassFromString(@"SSOAuthAdvice") alloc] init];
+    [advice setValue:[NSURL URLWithString:@"https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https://m.youtube.com/ytscframe&app=m&hl=en&next=%2F&hl=en&flowName=WebLiteSignIn"] forKey:l(@"URI")];
+    [advice setValue:@(2) forKey:l(@"adviceCode")];
+    [advice setValue:@"ChIiEAiDoPbg0jIQ-tua6twzGCESAzAuMQ" forKey:l(@"clientState")];
+    @try { [NSClassFromString(@"SSOKeychain") setAuthAdviceState:@"ChIiEAiDoPbg0jIQ-tua6twzGCESAzAuMQ" error:nil]; } @catch (NSException *e) {}
+    void (^cb)(id, NSError *) = [callback copy];
+    dispatch_async(dispatch_get_main_queue(), ^{ if (cb) cb(advice, nil); [cb release]; [advice release]; });
+}
+-(void)requestTokenForIdentity:(id)ident scopes:(id)sc clientID:(id)cid extraParameters:(id)ex callback:(id)cb callbackQueue:(id)q {
+    NSLog(@"[TubeReplacer] signin12: rpc token request scopes=%@ client=%@", sc, cid);
+    %orig;
+}
+-(void)requestCookiesForIdentity:(id)ident targetURLs:(id)urls callback:(id)cb {
+    NSLog(@"[TubeReplacer] signin12: rpc cookies request %@", urls);
+    %orig;
+}
+-(void)exchangeAuthorizationCode:(id)code verifier:(id)v callback:(id)cb {
+    NSLog(@"[TubeReplacer] signin12: rpc code exchange");
+    %orig;
+}
+%end
+
+// The signed-in cookies are the credentials and there is no token server to refresh against, so a failed refresh
+// or an "invalid grant" must not forget the account (13.37 would mark it as needing re-authentication, which is
+// what logged the account out again after every launch).
+%hook SSOService
+// YouTube Studio: signing in a picked identity asks Google for new auth advice (a dead server), fails and drops back to the
+// "sign in" screen. The keychain identity already holds the signed-in cookies, so treat it as signed in straight away.
+-(void)signInIdentity:(id)ident callback:(id)cb {
+    if ([[[NSBundle mainBundle] bundleIdentifier] isEqualToString:@"com.google.ios.ytcreator"] && ident && cb) {
+        NSLog(@"[TubeReplacer] signin12: Studio signInIdentity %@ -> signed in locally", ident);
+        @try { SEL ms = NSSelectorFromString(@"markIdentityAsSignedIn:updateAuthAdvice:"); if ([self respondsToSelector:ms]) ((void (*)(id, SEL, id, BOOL))objc_msgSend)(self, ms, ident, NO); } @catch (NSException *e) { NSLog(@"[TubeReplacer] signin12: markIdentityAsSignedIn threw %@", e); }
+        void (^c)(id, id) = [[cb copy] autorelease];
+        dispatch_async(dispatch_get_main_queue(), ^{ c(ident, nil); });
+        return;
+    }
+    %orig;
+}
+-(void)handleInvalidGrantForAuth:(id)auth {
+    NSLog(@"[TubeReplacer] signin12: ignoring invalid grant for %@", [auth respondsToSelector:@selector(userEmail)] ? [auth userEmail] : auth);
+}
+-(void)accessTokenRefreshFailed:(id)note {
+    NSLog(@"[TubeReplacer] signin12: ignoring failed token refresh %@", [note respondsToSelector:@selector(userInfo)] ? [note userInfo] : note);
+}
+-(void)finishEmbeddedSignInWithAuth:(id)auth expectedEmail:(id)email error:(NSError*)err callback:(id)cb {
+    NSLog(@"[TubeReplacer] signin12: finishEmbeddedSignIn err=%@ email=%@", err, email);
+    %orig;
+}
+%end
+
+%hook SSOKeychain
++(id)identitiesForConfiguration:(id)cfg error:(NSError**)err {
+    id r = %orig;
+    NSLog(@"[TubeReplacer] signin12: keychain identities: %lu err=%@", (unsigned long)[r count], err ? *err : nil);
+    return r;
+}
+%end
+
+// The account switcher's "Manage accounts" row: 10.x takes it as an argument of startSwitchAccount, 11 - 13 from this configuration flag
+%hook SSOConfiguration
+-(BOOL)enableManageOptionInAccountSelector { return YES; }
+%end
+%hook SSOAccountSelectorViewController
+-(BOOL)disableAccountManagement { return NO; }
+// 11.x reads the instance variable behind disableAccountManagement directly, so decide at this level (not while removing accounts)
+-(BOOL)shouldShowAccountManagerOption {
+    if ([self respondsToSelector:@selector(isRemoving)] && ((BOOL (*)(id, SEL))objc_msgSend)(self, @selector(isRemoving))) return %orig;
+    return YES;
+}
+%end
+%hook SSOInterfaceController
+-(void)startSwitchAccount:(id)ident completed:(id)cb {
+    SEL withManage = NSSelectorFromString(@"startSwitchAccount:showManageOption:completed:");
+    if ([self respondsToSelector:withManage]) { ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(self, withManage, ident, YES, cb); return; }
     %orig;
 }
 %end

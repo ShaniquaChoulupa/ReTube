@@ -36,6 +36,13 @@ NSString* version() {
 
 // All 2.x releases we know about share the 2.0.0 code paths.
 int majorVersion() {
+  // YouTube Music 1.x is built from the 10.x code base: give it the 10.x code paths, not the legacy 1.x app's
+  { NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+    if ([bid isEqualToString:@"com.google.ios.youtubemusic"] || [bid isEqualToString:@"com.google.ios.youtubekids"] || [bid isEqualToString:@"com.google.ios.youtubegaming"]) {
+      // 1.x / Kids / Gaming 1.x: the 10.x code base (Apiary transport). Music 2.x: built on the 12.x/13.x InnerTube service transport.
+      return NSClassFromString(@"YTBaseApiaryService") ? 10 : 13;
+    }
+  }
   return (int)[version() integerValue];
 }
 
@@ -94,7 +101,7 @@ bool isSupportedVersion() {
   // Versions covered by the InnerTube bridge (innertube.x). Version strings can carry a build
   // number (10.11 reports "10.11.11546"), so match on prefixes / major version.
   int major = majorVersion();
-  return [v hasPrefix:@"2.3."] || [v hasPrefix:@"2.9."] || major == 10 || major == 11 || major == 12 || major == 13;
+  return [v hasPrefix:@"2.3."] || [v hasPrefix:@"2.9."] || major == 10 || major == 11 || major == 12 || major == 13 || major == 14; // 14.x: ReTube 1.4.1 lets it start (untested), diag14.m logs what is missing
 }
 
 // i want to kill you youtube, or apple for this

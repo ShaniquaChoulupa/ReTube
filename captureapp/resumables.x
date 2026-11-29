@@ -17,19 +17,36 @@
 @interface KUUploader : NSObject
 -(KUVideo*)video;
 -(void)startSendingBytes;
+-(void)pauseUpload;
+-(void)requestResumableURL;
 -(void)uploadSucceeded;
 -(void)uploadFailedWithError:(NSError*)error responseData:(NSData*)data;
 -(id)valueForKey:(NSString*)key;
 @end
 
+// Capture 2.x keeps the upload state on uploader.video (+ metadata); 1.6.x on uploader.asset (a KUAsset)
+@interface NSObject (TRCapture16)
+-(id)videoTitle; -(void)setYtVideoID:(id)v; -(id)asset;
+@end
+static id TRUpVideo(id up) { return [up respondsToSelector:@selector(video)] ? [up video] : [up valueForKey:@"asset"]; }
+static id TRUpMeta(id up) { id v = TRUpVideo(up); return [v respondsToSelector:@selector(metadata)] ? [v metadata] : v; }
+static NSString *TRMetaTitle(id m) { return [m respondsToSelector:@selector(title)] ? [m title] : ([m respondsToSelector:@selector(videoTitle)] ? [m videoTitle] : @""); }
+static void TRMetaSetVideoID(id m, NSString *vid) {
+    if ([m respondsToSelector:@selector(setVideoID:)]) [m setVideoID:vid];
+    else if ([m respondsToSelector:@selector(setYtVideoID:)]) [m setYtVideoID:vid];
+}
+
 static NSString *TRStudioUA = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+static BOOL gBGInlineFailed = NO; // createvideo rejected an inline botguardClientResponse: use att/esr + the reauth page instead
 static NSString *gBGClientResponse = nil; // fresh botguard snapshot for the next createvideo
+static NSString *gStudioXsrf = nil; // XSRF_TOKEN of the studio page: what the web client sends as context.request.sessionInfo.token
 static NSString *gStudioKey = nil, *gStudioDelegated = nil, *gStudioVisitor = nil;
 
 static NSString *TRStudioSessionToken(void) {
     NSString *t = [[NSUserDefaults standardUserDefaults] stringForKey:@"TRStudioSessionToken"];
     NSDate *d = [[NSUserDefaults standardUserDefaults] objectForKey:@"TRStudioSessionTokenDate"];
-    return (t && d && -[d timeIntervalSinceNow] < 6 * 24 * 3600) ? t : nil;
+    if (t && d && -[d timeIntervalSinceNow] < 6 * 24 * 3600) return t;
+    return gStudioXsrf;
 }
 
 // withToken: include the cached session token (context.request.sessionInfo.token)
@@ -84,6 +101,13 @@ static void TRStudioEnsureConfig(void (^cb)(void)) {
         gStudioKey = [TRRegexGroup(page ?: @"", @"\"INNERTUBE_API_KEY\"\\s*:\\s*\"([^\"]+)\"") copy];
         gStudioDelegated = [TRRegexGroup(page ?: @"", @"\"DELEGATED_SESSION_ID\"\\s*:\\s*\"([^\"]*)\"") copy];
         gStudioVisitor = [TRRegexGroup(page ?: @"", @"\"VISITOR_DATA\"\\s*:\\s*\"([^\"]+)\"") copy];
+        NSString *xs = TRRegexGroup(page ?: @"", @"\"XSRF_TOKEN\"\\s*:\\s*\"([^\"]+)\"");
+        if ([xs length]) { // JSON-unescape (\u003d)
+            NSData *jd = [[NSString stringWithFormat:@"[\"%@\"]", xs] dataUsingEncoding:NSUTF8StringEncoding];
+            NSArray *ja = [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil];
+            gStudioXsrf = [([ja count] ? ja[0] : xs) copy];
+        }
+        NSLog(@"[TRCapture] studio xsrf token: %d", [gStudioXsrf length] > 0);
         NSLog(@"[TRCapture] studio page http=%ld bytes=%lu key=%d delegated=%d visitor=%d err=%@", (long)code, (unsigned long)[data length],
               [gStudioKey length] > 0, [gStudioDelegated length] > 0, [gStudioVisitor length] > 0, err);
         done();
@@ -193,7 +217,7 @@ static void TRStudioReauth(void (^cb)(BOOL ok)) {
             NSLog(@"[TRCapture] reauth: botguard response %lu chars", (unsigned long)[bgResponse length]);
             // ytstudio (python) sends the snapshot inline as botguardClientResponse on createvideo,
             // which avoids the att/esr round trip entirely
-            if ([bgResponse length]) {
+            if ([bgResponse length] && !gBGInlineFailed) {
                 gBGClientResponse = [bgResponse copy];
                 cbOnce(YES);
                 return;
@@ -255,15 +279,27 @@ static void TRStudioReauth(void (^cb)(BOOL ok)) {
     }];
 }
 
+static void TRCreateFailed(id me, NSError *err, NSInteger code, NSData *data) {
+    int fails = [objc_getAssociatedObject(me, "trFails") intValue] + 1;
+    objc_setAssociatedObject(me, "trFails", @(fails), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (fails >= 3) { // the app retries a failed upload on its own: stop the endless "finishing" loop
+        objc_setAssociatedObject(me, "trFails", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSLog(@"[TRCapture] createvideo failed %d times, pausing the upload", fails);
+        [[[[UIAlertView alloc] initWithTitle:@"Upload not finished" message:@"YouTube wants you to verify your account before it creates the video. The file is uploaded; try again later." delegate:nil cancelButtonTitle:@"OK" otherButtonTitles:nil] autorelease] show];
+        @try { [me pauseUpload]; return; } @catch (NSException *e) {}
+    }
+    [me uploadFailedWithError:(err ?: [NSError errorWithDomain:@"TRCapture" code:code userInfo:nil]) responseData:data];
+}
+
 static void TRCreateVideo(KUUploader *me, NSString *scotty, int attempt) {
-    KUVideo *video = [me video];
+    id video = TRUpVideo(me);
     objc_setAssociatedObject(video, "trBusy", @"1", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (![gStudioKey length]) {
         [me retain];
         TRStudioEnsureConfig(^{ TRCreateVideo(me, scotty, attempt); [me release]; });
         return;
     }
-    KUVideoMetadata *meta = [video metadata];
+    id meta = TRUpMeta(me);
     id authn = [[%c(KUUserAuthenticator) sharedInstance] authentication];
     NSString *channelId = [authn respondsToSelector:@selector(channelID)] ? [authn channelID] : @"";
     NSString *frontendId = objc_getAssociatedObject(video, "trFrontendId");
@@ -281,12 +317,13 @@ static void TRCreateVideo(KUUploader *me, NSString *scotty, int attempt) {
         @"resourceId": @{ @"scottyResourceId": @{ @"id": scotty } },
         @"frontendUploadId": frontendId,
         @"initialMetadata": @{
-            @"title": @{ @"newTitle": [meta title] ?: @"" },
+            @"title": @{ @"newTitle": TRMetaTitle(meta) ?: @"" },
             @"description": @{ @"newDescription": [meta desc] ?: @"", @"shouldSegment": @YES },
             @"privacy": @{ @"newPrivacy": privacy },
             @"draftState": @{ @"isDraft": @NO } },
         @"context": ctx, @"delegationContext": ctx[@"user"][@"delegationContext"] };
 
+    BOOL sentBG = gBGClientResponse != nil;
     if (gBGClientResponse) {
         NSMutableDictionary *withBG = [[body mutableCopy] autorelease];
         withBG[@"botguardClientResponse"] = gBGClientResponse;
@@ -305,11 +342,12 @@ static void TRCreateVideo(KUUploader *me, NSString *scotty, int attempt) {
         NSString *vid = [r isKindOfClass:[NSDictionary class]] ? r[@"videoId"] : nil;
         NSString *challenge = [r isKindOfClass:[NSDictionary class]] ? r[@"responseContext"][@"webResponseContextExtensionData"][@"challenge"][@"type"] : nil;
         NSLog(@"[TRCapture] createvideo: attempt=%d http=%ld videoId=%@ challenge=%@ err=%@", attempt, (long)code, vid, challenge, err);
+        if (challenge && sentBG) { gBGInlineFailed = YES; NSLog(@"[TRCapture] inline botguard response was not accepted, switching to att/esr + reauth"); }
         if (!vid && !challenge && data) NSLog(@"[TRCapture] createvideo body: %@", [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] autorelease]);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!(challenge && attempt < 2)) objc_setAssociatedObject(video, "trBusy", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             if (vid) {
-                @try { [meta setVideoID:vid]; } @catch (NSException *e) {}
+                @try { TRMetaSetVideoID(meta, vid); } @catch (NSException *e) {}
                 objc_setAssociatedObject(video, "trScotty", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 objc_setAssociatedObject(me, "trCreated", @"1", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 [me uploadSucceeded];
@@ -317,11 +355,11 @@ static void TRCreateVideo(KUUploader *me, NSString *scotty, int attempt) {
             } else if (challenge && attempt < 2) {
                 TRStudioReauth(^(BOOL ok) {
                     if (ok) TRCreateVideo(me, scotty, attempt + 1);
-                    else { objc_setAssociatedObject(video, "trBusy", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); [me uploadFailedWithError:[NSError errorWithDomain:@"TRCapture" code:401 userInfo:nil] responseData:nil]; }
+                    else { objc_setAssociatedObject(video, "trBusy", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); TRCreateFailed(me, nil, 401, nil); }
                     [me release];
                 });
             } else {
-                [me uploadFailedWithError:(err ?: [NSError errorWithDomain:@"TRCapture" code:code userInfo:nil]) responseData:data];
+                TRCreateFailed(me, err, code, data);
                 [me release];
             }
         });
@@ -332,10 +370,22 @@ static void TRCreateVideo(KUUploader *me, NSString *scotty, int attempt) {
 
 -(void)upload { NSLog(@"[TRCapture] -upload"); %orig; }
 -(void)beginUpload { NSLog(@"[TRCapture] -beginUpload"); %orig; }
--(void)prepareUpload { NSLog(@"[TRCapture] -prepareUpload (transcodeState=%d)", [[self video] transcodeState]); %orig; }
+-(void)prepareUpload { NSLog(@"[TRCapture] -prepareUpload"); %orig; }
 -(void)assetFileReady { NSLog(@"[TRCapture] -assetFileReady"); %orig; }
 -(void)startSendingBytes {
-    NSLog(@"[TRCapture] -startSendingBytes url=%@ file=%@", [self valueForKey:@"uploadURL"], [[self video] transcodedVideoURL]);
+    NSURL *cur = [self valueForKey:@"uploadURL"];
+    NSLog(@"[TRCapture] -startSendingBytes url=%@", cur);
+    // a session is good for one pass from offset 0; when the app restarts the send on its own (after a pause or a failure)
+    // the server expects another offset ("uploaded to the wrong offset"), so start over with a fresh session
+    NSString *used = objc_getAssociatedObject(self, "trUsedURL");
+    if (cur && used && [used isEqualToString:[cur absoluteString]] && !objc_getAssociatedObject(TRUpVideo(self), "trScotty")) {
+        NSLog(@"[TRCapture] upload session already used, opening a new one");
+        objc_setAssociatedObject(self, "trUsedURL", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self setValue:nil forKey:@"uploadURL"];
+        [self requestResumableURL];
+        return;
+    }
+    if (cur) objc_setAssociatedObject(self, "trUsedURL", [cur absoluteString], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     %orig;
 }
 -(void)uploadFailedWithError:(id)error responseData:(NSData*)data {
@@ -345,11 +395,11 @@ static void TRCreateVideo(KUUploader *me, NSString *scotty, int attempt) {
 
 // replaces the GData resumable-session request
 -(void)requestResumableURL {
-    if (objc_getAssociatedObject([self video], "trBusy")) {
+    if (objc_getAssociatedObject(TRUpVideo(self), "trBusy")) {
         NSLog(@"[TRCapture] createvideo/reauth already in flight, ignoring retry");
         return;
     }
-    NSString *held = objc_getAssociatedObject([self video], "trScotty");
+    NSString *held = objc_getAssociatedObject(TRUpVideo(self), "trScotty");
     if (held) {
         NSLog(@"[TRCapture] bytes already uploaded, retrying createvideo only");
         TRCreateVideo(self, held, 1);
@@ -363,7 +413,7 @@ static void TRCreateVideo(KUUploader *me, NSString *scotty, int attempt) {
     NSString *uuid = [(NSString *)CFUUIDCreateString(NULL, u) autorelease];
     CFRelease(u);
     NSString *frontendId = [NSString stringWithFormat:@"innertube_studio:%@:0", uuid];
-    objc_setAssociatedObject([self video], "trFrontendId", frontendId, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(TRUpVideo(self), "trFrontendId", frontendId, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://upload.youtube.com/upload/studio"]];
     [req setHTTPMethod:@"POST"];
@@ -400,8 +450,13 @@ static void TRCreateVideo(KUUploader *me, NSString *scotty, int attempt) {
     NSDictionary *j = resp ? [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil] : nil;
     NSString *scotty = [j isKindOfClass:[NSDictionary class]] ? j[@"scottyResourceId"] : nil;
     NSLog(@"[TRCapture] upload bytes done, scotty present=%d", scotty != nil);
-    if (!scotty) { %orig; return; }
-    objc_setAssociatedObject([self video], "trScotty", scotty, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!scotty) { // no scotty id means the bytes did not all arrive: never report this as a finished upload (it showed youtu.be/(null))
+        NSLog(@"[TRCapture] upload finished without a scotty id, treating it as a failure");
+        objc_setAssociatedObject(self, "trUsedURL", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self uploadFailedWithError:[NSError errorWithDomain:@"TRCapture" code:-5 userInfo:nil] responseData:resp];
+        return;
+    }
+    objc_setAssociatedObject(TRUpVideo(self), "trScotty", scotty, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     TRCreateVideo(self, scotty, 0);
 }
 

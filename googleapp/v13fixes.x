@@ -1,3 +1,4 @@
+extern int majorVersion(void);
 // v13fixes.x
 // TubeReplacer
 //
@@ -225,5 +226,71 @@ static CGSize TRBigTileSize(CGSize r) {
     if (gTRInSize) return %orig;                  // only the outermost call (view inside cell, subclass inside superclass) adds the height
     gTRInSize = YES; CGSize r = %orig; gTRInSize = NO;
     return TRBigTileSize(r);
+}
+%end
+
+// v12's player overlay has its own Share and Add to buttons, which the watch page's action row already offers
+%hook YTContentVideoPlayerOverlayView
+- (void)setAddToButtonVisible:(BOOL)v { %orig(majorVersion() == 12 ? NO : v); }
+- (void)setShareButtonVisible:(BOOL)v { %orig(majorVersion() == 12 ? NO : v); }
+- (void)setAddToButtonHidden:(BOOL)h animated:(BOOL)a { %orig(majorVersion() == 12 ? YES : h, a); }
+- (void)setShareButtonHidden:(BOOL)h animated:(BOOL)a { %orig(majorVersion() == 12 ? YES : h, a); }
+%end
+
+// YouTube Studio 1.3.0 asks Google for its minimum version and shows a blocking "out of date" screen when this old build is refused
+%hook KATUpdateChecker
+- (void)checkForUpdates { NSLog(@"[TubeReplacer] studio: update check skipped"); }
+- (void)processResult { }
+- (void)showUpdateRequiredViewController { NSLog(@"[TubeReplacer] studio: update-required screen suppressed"); }
+- (void)showUpdateRecommendedAlert { }
+%end
+
+// the first panel switch after sign-in is made with no navigation endpoint, builds no view controller from it and hands nil to
+// displayViewController:, which puts it into an array and aborts. Use the dashboard endpoint then, and never display nil.
+%hook KATDualPanelViewController
+- (void)displayViewController:(id)vc {
+    if (!vc) { NSLog(@"[TubeReplacer] studio: displayViewController nil ignored"); return; }
+    %orig;
+}
+- (void)navigateToNextNavEndpoint:(id)ep {
+    if (!ep) {
+        id left = [self respondsToSelector:@selector(leftViewController)] ? [self performSelector:@selector(leftViewController)] : nil;
+        SEL dash = NSSelectorFromString(@"navEndpointForDashboard");
+        if (left && [left respondsToSelector:dash]) ep = [left performSelector:dash];
+        if (!ep) { // 1.6+ has no such method on the panel: build the dashboard browse endpoint
+            @try {
+                Class be = NSClassFromString(@"YTIBrowseEndpoint"), ne = NSClassFromString(@"KATNavigationEndpoint");
+                id b = [[[be alloc] init] autorelease]; [b performSelector:@selector(setBrowseId:) withObject:@"FEdashboard"];
+                ep = [[[ne alloc] performSelector:NSSelectorFromString(@"initWithBrowseEndpoint:") withObject:b] autorelease];
+            } @catch (NSException *e) { NSLog(@"[TubeReplacer] studio: dashboard endpoint failed %@", e); }
+        }
+        NSLog(@"[TubeReplacer] studio: navigateToNextNavEndpoint nil -> %@", ep);
+        if (!ep) return;
+    }
+    %orig(ep);
+}
+%end
+// the same on the single panel layout (iPhone) of Studio 1.6+ / 17.x
+%hook KATSinglePanelViewController
+- (void)displayViewController:(id)vc {
+    if (!vc) { NSLog(@"[TubeReplacer] studio: displayViewController nil ignored"); return; }
+    %orig;
+}
+- (void)navigateToNextNavEndpoint:(id)ep {
+    if (!ep) {
+        id left = [self respondsToSelector:@selector(leftViewController)] ? [self performSelector:@selector(leftViewController)] : nil;
+        SEL dash = NSSelectorFromString(@"navEndpointForDashboard");
+        if (left && [left respondsToSelector:dash]) ep = [left performSelector:dash];
+        if (!ep) { // 1.6+ has no such method on the panel: build the dashboard browse endpoint
+            @try {
+                Class be = NSClassFromString(@"YTIBrowseEndpoint"), ne = NSClassFromString(@"KATNavigationEndpoint");
+                id b = [[[be alloc] init] autorelease]; [b performSelector:@selector(setBrowseId:) withObject:@"FEdashboard"];
+                ep = [[[ne alloc] performSelector:NSSelectorFromString(@"initWithBrowseEndpoint:") withObject:b] autorelease];
+            } @catch (NSException *e) { NSLog(@"[TubeReplacer] studio: dashboard endpoint failed %@", e); }
+        }
+        NSLog(@"[TubeReplacer] studio: navigateToNextNavEndpoint nil -> %@", ep);
+        if (!ep) return;
+    }
+    %orig(ep);
 }
 %end

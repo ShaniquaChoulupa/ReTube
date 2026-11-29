@@ -2,6 +2,8 @@
 // Google+ is gone, the error comes back unparsed and the app crashes. Answer it locally with the YouTube identity.
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
+#import <UIKit/UIKit.h>
+extern int majorVersion(void);
 
 extern NSString *gTRProfileName, *gTRProfilePhoto, *gTRProfileHandle;
 
@@ -38,6 +40,36 @@ extern NSString *gTRProfileName, *gTRProfilePhoto, *gTRProfileHandle;
 @end
 
 
+// Icons of the in-app share panel's targets (the answer to share/get_share_panel points at these addresses)
+@interface TRShareIconProtocol : NSURLProtocol
+@end
+@implementation TRShareIconProtocol
++ (BOOL)canInitWithRequest:(NSURLRequest *)request { return [[[request URL] path] hasPrefix:@"/tubereplacer/share/"]; }
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
+- (void)startLoading {
+    NSString *n = [[[[self request] URL] lastPathComponent] stringByDeletingPathExtension];
+    NSDictionary *glyph = @{ @"copy": @"\U0001F517", @"messages": @"\U0001F4AC", @"mail": @"\u2709", @"more": @"\u2022\u2022\u2022" };
+    NSString *g = glyph[n] ?: @"?";
+    CGSize sz = CGSizeMake(120, 120);
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 1);
+    [[UIColor colorWithWhite:0.88 alpha:1] setFill];
+    [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, 120, 120)] fill];
+    UIFont *f = [UIFont systemFontOfSize:52];
+    CGSize ts = [g sizeWithFont:f];
+    [[UIColor colorWithWhite:0.25 alpha:1] set];
+    [g drawInRect:CGRectMake(0, (120 - ts.height) / 2, 120, ts.height) withFont:f lineBreakMode:NSLineBreakByClipping alignment:NSTextAlignmentCenter];
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    NSData *d = UIImagePNGRepresentation(img) ?: [NSData data];
+    NSHTTPURLResponse *resp = [[[NSHTTPURLResponse alloc] initWithURL:[[self request] URL] statusCode:200 HTTPVersion:@"HTTP/1.1"
+        headerFields:@{ @"Content-Type": @"image/png", @"Content-Length": [NSString stringWithFormat:@"%lu", (unsigned long)[d length]] }] autorelease];
+    [[self client] URLProtocol:self didReceiveResponse:resp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+    [[self client] URLProtocol:self didLoadData:d];
+    [[self client] URLProtocolDidFinishLoading:self];
+}
+- (void)stopLoading {}
+@end
+
 static NSDictionary *TRPlusPersonDict(void) {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     NSString *name = [gTRProfileName length] ? gTRProfileName : [ud stringForKey:@"TRIdName"];
@@ -57,7 +89,10 @@ static NSDictionary *TRPlusPersonDict(void) {
 // Answer its request with the YouTube identity so the "could not load channel information" error (and the crash after it) cannot happen.
 %hook SSOProfileSource
 - (void)requestProfileForIdentity:(id)identity callback:(void (^)(id profile, NSError *error))callback {
-    NSDictionary *p = TRPlusPersonDict();
+    NSMutableDictionary *p = [[TRPlusPersonDict() mutableCopy] autorelease];
+    // 10.x reads profile[@"name"] as the display name string and calls -length on it
+    if (majorVersion() == 10) p[@"name"] = p[@"displayName"];
+    p[@"_date"] = [NSDate date]; // Studio's account chooser asserts that a profile carries its update date
     NSLog(@"[TubeReplacer] SSO profile request answered locally: %@", p[@"displayName"]);
     if (!callback) return;
     void (^cb)(id, NSError *) = [[callback copy] autorelease];
@@ -65,18 +100,25 @@ static NSDictionary *TRPlusPersonDict(void) {
 }
 %end
 
+%hook SSOProfileSource
+- (BOOL)isStaleProfile:(id)profile {
+    if ([profile isKindOfClass:[NSDictionary class]] && ![profile objectForKey:@"_date"]) return YES; // would assert "lacks update date" and abort
+    return %orig;
+}
+%end
+
 // sessions with their own configuration only use the protocols listed there
 %hook NSURLSessionConfiguration
 + (id)defaultSessionConfiguration {
     NSURLSessionConfiguration *c = %orig;
-    NSMutableArray *p = [NSMutableArray arrayWithObject:[TRPlusMeProtocol class]];
+    NSMutableArray *p = [NSMutableArray arrayWithObjects:[TRPlusMeProtocol class], [TRShareIconProtocol class], nil];
     [p addObjectsFromArray:[c protocolClasses] ?: @[]];
     [c setProtocolClasses:p];
     return c;
 }
 + (id)ephemeralSessionConfiguration {
     NSURLSessionConfiguration *c = %orig;
-    NSMutableArray *p = [NSMutableArray arrayWithObject:[TRPlusMeProtocol class]];
+    NSMutableArray *p = [NSMutableArray arrayWithObjects:[TRPlusMeProtocol class], [TRShareIconProtocol class], nil];
     [p addObjectsFromArray:[c protocolClasses] ?: @[]];
     [c setProtocolClasses:p];
     return c;
@@ -85,6 +127,7 @@ static NSDictionary *TRPlusPersonDict(void) {
 
 %ctor {
     [NSURLProtocol registerClass:[TRPlusMeProtocol class]];
+    [NSURLProtocol registerClass:[TRShareIconProtocol class]];
 }
 
 // "Invalid video – asset not readable": the editors refuse an asset whose isReadable is NO. On these devices the flag comes back NO

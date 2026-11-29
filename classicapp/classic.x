@@ -538,6 +538,8 @@ static void TRCDeliver(id request, id delegate, NSArray *videos, unsigned int st
     NSDictionary *info = @{ @"kind": kind, @"key": key, @"start": @(start) };
     NSLog(@"[TubeReplacerClassic] request kind=%@ key=%@ start=%u", kind, key, start);
     objc_setAssociatedObject(self, &kTRCInfoKey, info, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [req setTimeoutInterval:25]; // a stalled handshake must end in an error, not an endless spinner
+    NSLog(@"[TubeReplacerClassic] -> %@", [req URL]);
     [self loadRequest:req withDelegate:delegate accountAuthRequired:NO];
 }
 
@@ -856,6 +858,38 @@ static void TRCDeliver(id request, id delegate, NSArray *videos, unsigned int st
         NSLog(@"[TubeReplacerClassic] parse failed: %@", e);
         return 1;
     }
+}
+
+%end
+
+
+#pragma mark - Connection diagnostics + trust (iOS 5 does not know today's root certificates)
+
+%hook XMLSAXHTTPRequest
+
+- (BOOL)connection:(NSURLConnection *)c canAuthenticateAgainstProtectionSpace:(NSURLProtectionSpace *)ps {
+    if ([[ps authenticationMethod] isEqualToString:NSURLAuthenticationMethodServerTrust]) return YES;
+    return %orig;
+}
+
+- (void)connection:(NSURLConnection *)c didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)ch {
+    NSURLProtectionSpace *ps = [ch protectionSpace];
+    if ([[ps authenticationMethod] isEqualToString:NSURLAuthenticationMethodServerTrust] && [ps serverTrust]) {
+        NSLog(@"[TubeReplacerClassic] trusting %@ (server trust challenge)", [ps host]);
+        [[ch sender] useCredential:[NSURLCredential credentialForTrust:[ps serverTrust]] forAuthenticationChallenge:ch];
+        return;
+    }
+    %orig;
+}
+
+- (void)connection:(NSURLConnection *)c didFailWithError:(NSError *)e {
+    NSLog(@"[TubeReplacerClassic] connection failed: %@ (%@)", e, [[c originalRequest] URL]);
+    %orig;
+}
+
+- (void)connection:(NSURLConnection *)c didReceiveResponse:(NSURLResponse *)r {
+    if ([r isKindOfClass:[NSHTTPURLResponse class]]) NSLog(@"[TubeReplacerClassic] HTTP %ld for %@", (long)[(NSHTTPURLResponse *)r statusCode], [r URL]);
+    %orig;
 }
 
 %end

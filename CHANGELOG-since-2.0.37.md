@@ -1,3 +1,16 @@
+# ReTube 1.6
+- YouTube Music 3.x (3.47.4): new transport hook `tr_v15` on `YTBaseInnerTubeService performHTTPRequest:service:withIdentity:dataBlock:errorBlock:retryEnabled:nilIdentityIsSignedOut:`, routed to the existing bridge. `TRIsNewMusic()` = Music bundle, no `YTBaseApiaryService`, `YTIMusicCarouselShelfRenderer` present; the 1.10 code (`TRMusicBrowse`, `TRMusicPostProcess`) is only used when that is false.
+- browse / search / next / get_search_suggestions of the 3.x app are posted to music.youtube.com (`TRPostMusic`: WEB_REMIX context with a date-based clientVersion, cookie + SAPISIDHASH for the music origin when signed in, `SOCS=CAI` when not) and the JSON (formatted strings turned into runs) is encoded straight into the app's response class by the existing schema-reflection encoder. `guide` is answered empty. Player, like, playlist edit etc. keep using the existing YouTube paths.
+- Logging: `music: app asks`, `music: POST`, `music: ... answered http=`, renderer summaries (`raw` / `in` / `out`), unknown-key counts, and one `music: diag:` line at launch (classes present/missing, whether the `service:` transport exists).
+
+# ReTube 1.5
+- New base: TubeReplacer 2.0.294 (was 2.0.200), merged with ReTube 1.4.1's changes by a three-way merge (two overlaps, both kept: the share panel + Trending tab blocks, and the Music/Gaming post-processing + home-feed shuffle).
+- From upstream: signout.x, YouTube Music / Kids / Gaming (filter + bridge code), YouTube 14.x in isSupportedVersion, signed-in player retry (TRFetchPlayerEx), newer signin.x / signin12.x / keychainfallback.x / plusme.x / channelheader.x / resumables.x.
+- Kept from ReTube: package id com.retube.lol, name and icons, 720p merge code (off by default), more suggested videos (signed-in fix), tile hooks + dump, diag14.m, TRMuxer link refresh, settings switches, the GitHub build workflow.
+
+# ReTube 1.4.1
+- YouTube 14.x passes isSupportedVersion() (no "not supported" popup); new diag14.m logs `diag: YouTube <ver> ... N of M classes missing: ...` at launch. 720p default off (EnableHD must be on).
+
 # ReTube 1.4 (on top of 1.3)
 - 720p reworked: the iPhone-client HLS list is gone (YouTube answers `hls=no`), so the 720p H.264 video-only + AAC audio-only streams of the android client (fallback: android VR client) are merged locally by TRMuxer into one MP4 (itag 22 entry next to the 360p one). Links are probed first; TRMuxCreateRefreshing re-fetches the player response and swaps in new links when YouTube answers 403 mid-playback. Videos over 25 minutes and live streams are skipped. Failures count (3 in a row pause HD for 5 min).
 - Suggested videos: the "more" token is searched in the whole list (signed-in answers wrap it), extra items are appended to the same list; log line when no token is found.

@@ -12,6 +12,9 @@
 - (UIView *)bannerImageView;
 - (UILabel *)titleLabel;
 - (UIView *)subscribeSwitch;
+- (UIView *)notificationMultiToggleButton;
+- (UIView *)notificationToggleButton;
+- (UIView *)notificationOptionsButton;
 - (UILabel *)subscriberCountLabel;
 - (void)setSubscriberCount:(id)count;
 - (CGFloat)avatarImageLength;
@@ -90,12 +93,26 @@ static BOOL TRNoBanner(id v) { return majorVersion() == 12 && [objc_getAssociate
         CGFloat right = W - 16;
         // subscribe button on the right
         CGFloat sx = right;
+        // the notification bell (one of three buttons, whichever the app shows) sits right of the subscribe button
+        UIView *bell = nil;
+        @try {
+            for (UIView *b in @[ [self notificationMultiToggleButton] ?: (id)[NSNull null], [self notificationToggleButton] ?: (id)[NSNull null], [self notificationOptionsButton] ?: (id)[NSNull null] ])
+                if ([b isKindOfClass:[UIView class]] && ![b isHidden] && b.alpha > 0.01) { bell = b; break; }
+        } @catch (NSException *e) {}
+        CGFloat bellW = 0;
+        if (bell && !(sw && [sw isHidden])) { [bell sizeToFit]; bellW = MAX(bell.frame.size.width, 36) + 4; }
         if (sw && ![sw isHidden]) {
             CGSize ss = sw.frame.size;
             CGFloat sw_ = MIN(MAX(ss.width, 110), 190), sh = MAX(ss.height, 32);
-            sx = right - sw_;
+            sx = right - bellW - sw_;
             sw.frame = CGRectMake(sx, rowTop + 6, sw_, sh);
             [self bringSubviewToFront:sw];
+            if (bell) {
+                if (bell.superview != self) [self addSubview:bell];
+                CGFloat bw = bellW - 4, bh = MAX(bell.frame.size.height, 36);
+                bell.frame = CGRectMake(right - bw, rowTop + 6 + (sh - bh) / 2, bw, bh);
+                [self bringSubviewToFront:bell];
+            }
         }
         CGFloat x = CGRectGetMaxX(a) + 14, w = sx - 12 - x;
         if (w < 60) return;

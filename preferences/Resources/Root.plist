@@ -761,7 +761,7 @@
 			<key>label</key>
 			<string>settings.video.enable_hd</string>
 			<key>default</key>
-			<true/>
+			<false/>
 		</dict>
 		<dict>
 			<key>cell</key>

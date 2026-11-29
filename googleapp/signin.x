@@ -78,6 +78,22 @@
   return nil;
 }
 -(SSOIdentityPrivate*)initWithConfiguration:(id)configuration keychainItem:(NSDictionary*)keychainItem {
+  if (![self respondsToSelector:@selector(initWithConfiguration:)]) {
+    // 14.x: no plain initWithConfiguration: any more (the keychain item init builds its own authorization),
+    // so let the app restore the identity and then put the cookie fields back on its authorization
+    id restored = %orig;
+    NSData *kd = [keychainItem objectForKey:(__bridge id)kSecValueData];
+    Class A = NSClassFromString(@"SSOLoginScopedAuthorization");
+    if (restored && kd && A) {
+      NSString *s = [[[NSString alloc] initWithData:kd encoding:4] autorelease];
+      NSDictionary *decoded = s ? [(id)A dictionaryWithResponseString:s] : nil;
+      id auth = [restored auth];
+      NSLog(@"[TubeReplacer] signin: restored identity (14.x): %lu stored field(s), auth=%@", (unsigned long)[decoded count], auth ? @"yes" : @"no");
+      if (auth && [decoded count] && [auth respondsToSelector:@selector(setParameters:)]) [auth setParameters:decoded];
+      if ([decoded[@"fullName"] length]) [restored setUserFullName:decoded[@"fullName"]];
+    } else NSLog(@"[TubeReplacer] signin: identity restore (14.x) gave %@ (data %lu bytes)", restored ? @"an identity" : @"nothing", (unsigned long)[kd length]);
+    return restored;
+  }
   SSOIdentityPrivate *identity = [self initWithConfiguration:configuration];
   if ( identity )
   {

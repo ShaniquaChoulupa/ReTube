@@ -32,3 +32,18 @@ NSLog(@"%@", callstackString);
   before `TRNormalizeResponse`; caps 90, dedup by videoId. Logs `related:` incl. why nothing was added.
 - Tiles: v13fixes.x `TRBigTileIn` (cell or view -> `TRFindTileRow` finds the view with a thumbnail-shaped direct child -> `TRBigTile` enlarges it by up to 1.25 if the row is tall enough). Hooks: YTCompactVideoView, YTCompactSuggestedVideoCell,
   YTCompactVideoCell, YTSuggestedVideoCell (`sizeThatFits:` adds the height once, `gTRInSize`). Dump of the first 4 view trees (`tile #n (class)`).
+
+## ReTube 1.5 notes (new base, untested on a device when written)
+- Base is TubeReplacer 2.0.294. Merge method: `git merge-file` of upstream 2.0.294 (current), upstream 2.0.200 (base) and ReTube 1.4.1 (other) for innertube.x, playerservice.x, v13fixes.x, general.m, classicapp/classic.x, googleapp/Makefile. Files only ReTube changed (TRMuxer.*, crashreporter.x, general.x, preferences, icons, diag14.m, workflow, docs) were copied over; files only upstream changed were taken as they are.
+- innertube.x conflicts resolved by keeping both sides: (1) upstream's share panel block + ReTube's Trending/home-feed block (a closing brace had to be added after the upstream block), (2) upstream's Music/Gaming post-processing + ReTube's `TRShuffleHomeVideos(TRExtendHomeFeed(norm))` line.
+- Bundle filter (TubeReplacerGoogle.plist) now also lists com.google.ios.youtubemusic, youtubekids, youtubegaming. Upstream's Music support targets YouTube Music 1.10. 1.6 adds a separate path for Music 3.x (see below); ReMusic (the old standalone tweak) is not part of this package.
+- Not compiled here: Logos files cannot be built on this machine (bracket balance and duplicate-definition checks only).
+
+
+## 1.6: YouTube Music 3.47.4 (untested)
+Why upstream's Music code does nothing on 3.47.4: it hooks the 10.x Apiary transport and builds the 1.10 tabbed layout (musicList/Narrow/WideVideoRenderer rows). 3.47.4 has no YTBaseApiaryService and only the `service:` transport selector, and its shelves are the newer musicCarouselShelfRenderer / musicTwoRowItemRenderer / musicResponsiveListItemRenderer family.
+Design: hook the `service:` transport, `TRBridgeIntercept` -> `TRBridgeRun` -> `TRNewMusicRun`. The request body is decoded from the app's protobuf (browseId, params, continuation, query, videoId, playlistId, ...), only those keys go to music.youtube.com/youtubei/v1/<endpoint> as WEB_REMIX, and the JSON answer is encoded into the response class (`YTIBrowseResponse`, `YTISearchResponse`, `YTIWatchNextResponse`) with TRParseJSONInto.
+Things that can go wrong, and where the log shows it:
+- the hook never fires: no `music: transport call` lines. Then the app uses another path (e.g. gRPC / the valueHandler variant) and the `music: diag:` line says what exists.
+- server refuses (HTTP 400/403): `music: ... failed body:` shows the first 400 bytes. The client version can be overridden with the `MusicClientVersion` plist key.
+- the app does not draw the result: `bridge music <endpoint>: N field(s) set, M unknown key(s) dropped (top: ...)` and the in/out renderer summaries show which renderers the app's message could not hold.

@@ -1,8 +1,8 @@
 Package: com.retube.lol
 Name: ReTube
-Version: 1.4
+Version: 1.6
 Architecture: iphoneos-arm
-Description: A fix for YouTube with sign-in. Based on TubeReplacer by Preloading (GPLv3).
+Description: A fix for YouTube with sign-in (also YouTube Music 1.x/3.x, Kids and Gaming). Based on TubeReplacer 2.0.294 by Preloading (GPLv3).
 Maintainer: Jeremy
 Author: Jeremy
 Section: Tweaks

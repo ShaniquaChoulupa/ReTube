@@ -52,8 +52,9 @@ static void KCMirrorStore(NSDictionary *a) {
 
 static OSStatus tr_add(CFDictionaryRef attrs, CFTypeRef *result) {
     OSStatus r = orig_add(attrs, result);
-    if (r == errSecDuplicateItem) return r;
     NSDictionary *a = KCOnlyAttrs((NSDictionary *)attrs);
+    // an old item the (re-signed) app can no longer read blocks the add with "duplicate": keep the new value in the app's copy anyway
+    if (r == errSecDuplicateItem) { if (a[(id)kSecValueData]) KCMirrorStore(a); return r; }
     if (r == errSecSuccess) { if (a[(id)kSecValueData]) KCMirrorStore(a); return r; }
     KCMirrorStore(a);
     NSLog(@"[TubeReplacer] keychain fallback: SecItemAdd failed (%d), stored item (%@ / %@) in the app instead", (int)r, a[(id)kSecAttrService], a[(id)kSecAttrAccount]);
@@ -93,12 +94,18 @@ static OSStatus tr_update(CFDictionaryRef query, CFDictionaryRef upd) {
     [gKCLock lock];
     NSMutableArray *items = KCLoad(); BOOL any = NO;
     for (NSMutableDictionary *it in items) if (KCMatches(it, (NSDictionary *)query)) { [it addEntriesFromDictionary:KCOnlyAttrs((NSDictionary *)upd)]; any = YES; }
+    if (!any) { // nothing mirrored yet (the item was written before the mirror existed): build it from the query plus the update
+        NSMutableDictionary *m = [NSMutableDictionary dictionaryWithDictionary:KCOnlyAttrs((NSDictionary *)query)];
+        [m addEntriesFromDictionary:KCOnlyAttrs((NSDictionary *)upd)];
+        if (m[(id)kSecValueData]) { [items addObject:m]; any = YES; }
+    }
     if (any) KCSave(items);
     [gKCLock unlock];
     return (r != errSecSuccess && any) ? errSecSuccess : r;
 }
 static OSStatus tr_delete(CFDictionaryRef query) {
     OSStatus r = orig_delete(query);
+    NSLog(@"[TubeReplacer] keychain fallback: SecItemDelete -> %d (%@ / %@)", (int)r, ((NSDictionary *)query)[(id)kSecAttrService], ((NSDictionary *)query)[(id)kSecAttrAccount]);
     [gKCLock lock];
     NSMutableArray *items = KCLoad(); NSUInteger before = [items count];
     for (NSInteger i = (NSInteger)[items count] - 1; i >= 0; i--) if (KCMatches(items[i], (NSDictionary *)query)) [items removeObjectAtIndex:i];
@@ -107,6 +114,14 @@ static OSStatus tr_delete(CFDictionaryRef query) {
     return (r != errSecSuccess && [items count] != before) ? errSecSuccess : r;
 }
 
+// Account removal in the app: forget everything the mirror holds, or the copy keeps answering with the removed account.
+void TRKeychainMirrorWipe(void) {
+    [gKCLock lock];
+    NSUInteger n = [KCLoad() count];
+    [[NSFileManager defaultManager] removeItemAtPath:KCPath() error:nil];
+    [gKCLock unlock];
+    NSLog(@"[TubeReplacer] keychain fallback: wiped %lu mirrored item(s)", (unsigned long)n);
+}
 __attribute__((constructor)) static void TRKeychainFallbackInit(void) {
     gKCLock = [[NSLock alloc] init];
     MSHookFunction((void *)SecItemAdd, (void *)tr_add, (void **)&orig_add);

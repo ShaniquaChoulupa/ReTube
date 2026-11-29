@@ -15,6 +15,7 @@ COMMON_GOOGLE = $(THEOS_PROJECT_DIR)/common-google
 
 TubeReplacerGoogle_FILES = polyfill.x \
 	keychainfallback.x \
+	signout.x \
 	v13fixes.x \
 	apiaryauth.x \
 	signin.x \
@@ -51,6 +52,7 @@ TubeReplacerGoogle_FILES = polyfill.x \
 	infooverflowfix.x \
 	videostats.x \
 	migration.x \
+	diag14.m \
 	$(shell find $(COMMON)/challengesolver -type f -name '*.m') \
 	$(shell find $(COMMON)/SABR -type f -name '*.m') \
 	Translators/TRJSONUtils.m \
