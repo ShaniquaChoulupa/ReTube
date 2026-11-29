@@ -1180,7 +1180,7 @@
         // tubereplacer already has stuff to check for changed cookies, so this will just add a cookie dedicated to this
         console.log(id);
         document.write("<html><body>Please wait...</body></html>");
-        if (id != 0) {
+        if (id != 0 && id != "None") { // ReTube 1.7: the main account needs no extra request
             var xmlHttp = new XMLHttpRequest();
             xmlHttp.onreadystatechange = function() {
                 if (xmlHttp.readyState == 4) {

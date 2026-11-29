@@ -1,3 +1,8 @@
+# ReTube 1.7
+- YouTube 14.x: `signin12.x` swaps a first-load request for Google's normal sign-in page (accounts.google.com ServiceLogin / signin / o/oauth2 / AccountChooser, no body, no `WebLiteSignIn`) for the lite login, in UIWebView and WKWebView (`TRLiteLoginRequest`, groups TRLiteWebUI / TRLiteWebWK, installed when SSOSignInViewController or SSORPCService exists).
+- Account chooser: empty list -> "Continue / Use your main account" button that sets `tubereplacer_account_selected=None` and goes on directly; plain fallback page when `account_selector.html` cannot be read; the template's `selectAccount` skips the extra request for "None".
+- diag14.m: `diag: sign-in hooks without a method to attach to: ...` and the method lists of SSORPCService / SSOSignInViewController / SSOOAuth2SignIn.
+
 # ReTube 1.6
 - YouTube Music 3.x (3.47.4): new transport hook `tr_v15` on `YTBaseInnerTubeService performHTTPRequest:service:withIdentity:dataBlock:errorBlock:retryEnabled:nilIdentityIsSignedOut:`, routed to the existing bridge. `TRIsNewMusic()` = Music bundle, no `YTBaseApiaryService`, `YTIMusicCarouselShelfRenderer` present; the 1.10 code (`TRMusicBrowse`, `TRMusicPostProcess`) is only used when that is false.
 - browse / search / next / get_search_suggestions of the 3.x app are posted to music.youtube.com (`TRPostMusic`: WEB_REMIX context with a date-based clientVersion, cookie + SAPISIDHASH for the music origin when signed in, `SOCS=CAI` when not) and the JSON (formatted strings turned into runs) is encoded straight into the app's response class by the existing schema-reflection encoder. `guide` is answered empty. Player, like, playlist edit etc. keep using the existing YouTube paths.

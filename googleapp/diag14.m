@@ -116,6 +116,31 @@ __attribute__((constructor)) static void TRDiagInit(void) {
             NSLog(@"[TubeReplacer] diag: YouTube %@ (build %@, %@) on iOS %@, bridge=%d, %lu of %lu classes missing: %@",
                   info[@"CFBundleShortVersionString"], info[@"CFBundleVersion"], bid, [[UIDevice currentDevice] systemVersion], bridge,
                   (unsigned long)[missing count], (unsigned long)[names count], [missing componentsJoinedByString:@" "]);
+            if (NSClassFromString(@"SSOService") || NSClassFromString(@"SSORPCService")) {
+                // ReTube 1.7: which of the sign-in methods ReTube attaches to exist in this version, and what the sign-in classes offer
+                NSMutableArray *gone = [NSMutableArray array];
+                for (NSArray *pr in @[ @[@"SSORPCService", @"requestAuthAdviceReauthenticating:service:callback:"], @[@"SSOOAuth2SignIn", @"startSigningIn"],
+                                       @[@"SSOOAuth2SignIn", @"cookiesChanged:"], @[@"SSOOAuth2SignIn", @"cookiesDidUpdate:"], @[@"SSOOAuth2SignIn", @"authCodeObtained"],
+                                       @[@"SSOConfiguration", @"enableWebKit"], @[@"SSOSignInViewController", @"viewWillAppear:"],
+                                       @[@"SSOService", @"writeAndAuthorizeIdentity:outputIdentity:error:"], @[@"SSOKeychain", @"identitiesForConfiguration:error:"],
+                                       @[@"SSOLoginScopedAuthorization", @"setAccessToken:"], @[@"SSOIdentityPrivate", @"auth"] ]) {
+                    Class k = NSClassFromString(pr[0]);
+                    if (!k) { [gone addObject:[pr[0] stringByAppendingString:@" (class)"]]; continue; }
+                    if (!class_getInstanceMethod(k, NSSelectorFromString(pr[1]))) [gone addObject:[NSString stringWithFormat:@"%@ %@", pr[0], pr[1]]];
+                }
+                NSLog(@"[TubeReplacer] diag: sign-in hooks without a method to attach to: %@", [gone count] ? [gone componentsJoinedByString:@" | "] : @"none");
+                for (NSString *cn in @[ @"SSORPCService", @"SSOSignInViewController", @"SSOOAuth2SignIn" ]) {
+                    Class k = NSClassFromString(cn);
+                    if (!k) continue;
+                    unsigned int n = 0; Method *ms = class_copyMethodList(k, &n);
+                    NSMutableArray *names = [NSMutableArray array];
+                    for (unsigned int i = 0; i < n; i++) [names addObject:NSStringFromSelector(method_getName(ms[i]))];
+                    free(ms);
+                    NSString *joined = [names componentsJoinedByString:@" "];
+                    if ([joined length] > 2500) joined = [joined substringToIndex:2500];
+                    NSLog(@"[TubeReplacer] diag: %@ methods (%u): %@", cn, n, joined);
+                }
+            }
             if ([bid isEqualToString:@"com.google.ios.youtubemusic"]) {
                 // ReTube 1.6: what the Music app is made of, so one log shows whether the 3.x path applies
                 NSMutableArray *have = [NSMutableArray array], *lack = [NSMutableArray array];

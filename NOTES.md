@@ -47,3 +47,7 @@ Things that can go wrong, and where the log shows it:
 - the hook never fires: no `music: transport call` lines. Then the app uses another path (e.g. gRPC / the valueHandler variant) and the `music: diag:` line says what exists.
 - server refuses (HTTP 400/403): `music: ... failed body:` shows the first 400 bytes. The client version can be overridden with the `MusicClientVersion` plist key.
 - the app does not draw the result: `bridge music <endpoint>: N field(s) set, M unknown key(s) dropped (top: ...)` and the in/out renderer summaries show which renderers the app's message could not hold.
+
+
+## 1.7: YouTube 14.x sign-in (untested)
+The upstream 14.x sign-in (2.0.294) answers `SSORPCService requestAuthAdviceReauthenticating:service:callback:` with the lite login address and turns `SSOConfiguration enableWebKit` off. If 14.44.3 asks for its sign-in address another way those hooks do nothing and the app loads Google's modern sign-in page (Next does nothing). 1.7 adds a second layer that does not depend on the method names: the web view's `loadRequest:` itself. If this still does not reach the lite login, the `diag:` lines in the log (`sign-in hooks without a method to attach to`, the method lists) say what 14.44.3 calls things, and `signin12: sign-in page ... -> lite login` appears when the swap fires.

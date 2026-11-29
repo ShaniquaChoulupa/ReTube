@@ -476,8 +476,20 @@ static NSString *TRSapisidHash(NSString *sapisid, NSString *origin) {
 
               [allAccountsHTML appendString:accountElement];
           }
+          if (![allAccountsHTML length]) {
+              // ReTube 1.7: nothing could be read from Google's answer (it changed before and may again): still let the sign-in go on with the
+              // main account. The button sets the "account chosen" cookie itself and goes on, with none of the extra web request.
+              [allAccountsHTML appendString:@"<li class=\"active-session-account\"><button onclick=\"document.cookie='tubereplacer_account_selected=None'; window.location.href='https://www.youtube.com/ytscframe';\">"
+                                  "<span class=\"account-name\">Continue</span><span class=\"account-email\">Use your main account</span></button></li>"];
+              NSLog(@"[TubeReplacer] signin12: no accounts could be read from the answer, offering the main account");
+          }
           NSError *err = nil;
           NSString *baseHTML = [NSString stringWithContentsOfFile:@"/Library/Application Support/TubeReplacer/account_selector.html" encoding:NSUTF8StringEncoding error:&err];
+          if (![baseHTML length]) {
+              NSLog(@"[TubeReplacer] signin12: account_selector.html could not be read (%@), using a plain page", err);
+              baseHTML = @"<html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"></head><body><h2>Choose an account</h2><ol>{{ SPECIAL_TUBEREPLACER_ACCOUNTS_FIELD }}</ol>"
+                         "<script>function selectAccount(id){ document.cookie='tubereplacer_account_selected='+id; window.location.href='https://www.youtube.com/ytscframe'; }</script></body></html>";
+          }
           htmlString = [baseHTML stringByReplacingOccurrencesOfString:@"{{ SPECIAL_TUBEREPLACER_ACCOUNTS_FIELD }}" withString:allAccountsHTML];
 
 
@@ -764,3 +776,49 @@ static NSString *TRSapisidHash(NSString *sapisid, NSString *origin) {
     %orig;
 }
 %end
+
+// ======================================================================================
+// ReTube 1.7: YouTube 14.x, "does not bring me to the lite login".
+// The hooks above give the sign-in screen the lite login address, but each app version finds that address its own way
+// (12.x / 13.x: startSigningIn, 14.x: SSORPCService, anything else: Google's own answer, which is the modern login page that
+// old iOS web views cannot run: Next does nothing). Whatever the way, the page ends up in a web view as a plain request, so the
+// request itself is swapped here: Google's sign-in address without the lite flow name becomes the lite login. Only the first
+// load is touched (a request without a body, a Google accounts address that has none of the lite markers).
+// ======================================================================================
+static NSString *const kTRLiteLoginURL = @"https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https://m.youtube.com/ytscframe&app=m&hl=en&next=%2F&hl=en&flowName=WebLiteSignIn";
+static NSURLRequest *TRLiteLoginRequest(NSURLRequest *req) {
+    @try {
+        NSURL *u = [req URL];
+        if (![[u host] isEqualToString:@"accounts.google.com"]) return req;
+        NSString *abs = [u absoluteString];
+        if ([abs rangeOfString:@"WebLiteSignIn"].location != NSNotFound) return req;
+        if ([[req HTTPBody] length]) return req;
+        NSString *path = [u path] ?: @"";
+        if (!([path hasPrefix:@"/ServiceLogin"] || [path hasPrefix:@"/signin"] || [path hasPrefix:@"/v3/signin"] || [path hasPrefix:@"/o/oauth2"] || [path hasPrefix:@"/AccountChooser"])) return req;
+        NSLog(@"[TubeReplacer] signin12: sign-in page %@ -> lite login", abs);
+        return [NSURLRequest requestWithURL:[NSURL URLWithString:kTRLiteLoginURL]];
+    } @catch (NSException *e) { return req; }
+}
+
+%group TRLiteWebUI
+%hook UIWebView
+-(void)loadRequest:(NSURLRequest *)request { %orig(TRLiteLoginRequest(request)); }
+%end
+%end
+
+%group TRLiteWebWK
+%hook WKWebView
+-(id)loadRequest:(NSURLRequest *)request { return %orig(TRLiteLoginRequest(request)); }
+%end
+%end
+
+%ctor {
+    @autoreleasepool {
+        %init;
+        if (NSClassFromString(@"SSOSignInViewController") || NSClassFromString(@"SSORPCService")) {
+            %init(TRLiteWebUI);
+            if (NSClassFromString(@"WKWebView")) { %init(TRLiteWebWK); }
+            NSLog(@"[TubeReplacer] signin12: lite login enforcement installed (UIWebView%@)", NSClassFromString(@"WKWebView") ? @" + WKWebView" : @"");
+        }
+    }
+}
